@@ -1259,6 +1259,29 @@ static void fbsd_cpu_quiesce_gate(void *arg)
 	*(volatile uint64_t *)fbsd_phys_ptr(0xe4800e60) |= 0x00100140ULL;
 	*(volatile uint64_t *)fbsd_phys_ptr(0xe4800e60) &= ~0x00100140ULL;
 
+	/*
+	 * Enable AMD Liverpool Azalia HDA audio endpoints and set clean pin
+	 * configuration defaults before booting FreeBSD (matches ps4-kexec):
+	 *   Pin 0 (0x5e00): HDMI/DP digital out  (0x185600f0)
+	 *   Pin 1 (0x5e18): Not connected        (0x500000f0)
+	 *   Pin 2 (0x5e30): Optical S/PDIF out   (0x014510f0)
+	 */
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e00) = 0x154;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e04) = 0x80000000;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e18) = 0x154;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e1c) = 0x00000000;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e30) = 0x154;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e34) = 0x80000000;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4813404) = 1;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe481340c) = 1;
+
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e00) = 0x156;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e04) = 0x185600f0;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e18) = 0x156;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e1c) = 0x500000f0;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e30) = 0x156;
+	*(volatile uint32_t *)fbsd_phys_ptr(0xe4805e34) = 0x014510f0;
+
 	fbsd_boot();
 }
 
