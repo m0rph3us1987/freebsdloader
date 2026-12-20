@@ -1,0 +1,11 @@
+build/
+module/build/
+payload/build/
+common/module_blob.h
+*.bin
+*.elf
+*.o
+tests/test_elf
+tests/test_metadata
+tests/test_pagetables
+__pycache__/
