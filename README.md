@@ -48,6 +48,32 @@ make test
 make test KERNEL_IMAGE=/path/to/kernel.image
 ```
 
+## Configuring CPU RAM / GPU VRAM Split (`env.txt`)
+
+The PS4's 8 GiB unified GDDR5 memory is split between FreeBSD system RAM and
+reserved GPU VRAM starting at physical address `0x100000000` (4 GiB).
+You can set `ps4.vram_gb` (`1` through `6`) in `env.txt`:
+
+| `ps4.vram_gb` | Usable FreeBSD RAM | Reserved GPU VRAM |
+| ------------- | ------------------ | ----------------- |
+| `6` (default) | ~2.0 GiB (low 2 GiB) | ~6.0 GiB (6128 MiB) |
+| `5`           | ~3.0 GiB           | 5.0 GiB (5120 MiB) |
+| `4`           | ~4.0 GiB           | 4.0 GiB (4096 MiB) |
+| `3`           | ~5.0 GiB           | 3.0 GiB (3072 MiB) |
+| `2`           | ~6.0 GiB           | 2.0 GiB (2048 MiB) |
+| `1`           | ~7.0 GiB           | 1.0 GiB (1024 MiB) |
+
+Example `env.txt`:
+
+```ini
+# Reserve 2 GiB for GPU VRAM and expose ~6 GiB RAM to FreeBSD
+ps4.vram_gb=2
+```
+
+The loader configures matching MTRRs on all 8 cores, updates the GPU MC VRAM
+aperture before handover, and exports `ps4.vram_gb`, `ps4.vram_base`, and
+`ps4.vram_size` into FreeBSD's `kenv`.
+
 ## Deploying to PS4 (FW 12.00)
 
 1. Place `kernel.image` (and optionally `env.txt`) on a USB drive root

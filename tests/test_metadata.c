@@ -177,6 +177,83 @@ int main(void)
         CHECK(end[0] == 0 && end[1] == 0, "the metadata has no end marker");
     }
 
+    /* Verify env.txt ps4.vram_gb parser (defaults, comments, clamping). */
+    {
+        const char *env_default = "# comment\nvfs.root.mountfrom=ext2fs:/dev/md0\n";
+        const char *env_2gb = "# PS4 RAM split\n  ps4.vram_gb=2  \r\n";
+        const char *env_clamp_lo = "ps4.vram_gb=0\n";
+        const char *env_clamp_hi = "ps4.vram_gb=9\n";
+        const char *env_commented = "# ps4.vram_gb=1\n";
+
+        CHECK(fbsd_parse_vram_gb(NULL, 0) == FBSD_DEFAULT_VRAM_GB,
+              "NULL env did not default to %d", FBSD_DEFAULT_VRAM_GB);
+        CHECK(fbsd_parse_vram_gb(env_default, strlen(env_default)) ==
+              FBSD_DEFAULT_VRAM_GB, "missing key did not default");
+        CHECK(fbsd_parse_vram_gb(env_2gb, strlen(env_2gb)) == 2,
+              "failed to parse ps4.vram_gb=2");
+        CHECK(fbsd_parse_vram_gb(env_clamp_lo, strlen(env_clamp_lo)) ==
+              FBSD_MIN_VRAM_GB, "failed to clamp low vram_gb");
+        CHECK(fbsd_parse_vram_gb(env_clamp_hi, strlen(env_clamp_hi)) ==
+              FBSD_MAX_VRAM_GB, "failed to clamp high vram_gb");
+        CHECK(fbsd_parse_vram_gb(env_commented, strlen(env_commented)) ==
+              FBSD_DEFAULT_VRAM_GB, "commented ps4.vram_gb should be ignored");
+    }
+
+    /* Verify 8 GiB GDDR5 SMAP layout across all valid ps4.vram_gb (1..6). */
+    for (int vgb = FBSD_MIN_VRAM_GB; vgb <= FBSD_MAX_VRAM_GB; vgb++) {
+        struct fbsd_bios_smap vmap[FBSD_SMAP_MAX];
+        size_t vn = fbsd_build_smap_vram(vmap, FBSD_SMAP_MAX, vgb);
+        u64 expected_vram = fbsd_vram_size_bytes(vgb);
+        u64 expected_high = FBSD_HIGH_RAM_TOTAL - expected_vram;
+        u64 total_mem = 0;
+        int saw_vram = 0;
+        int saw_high = 0;
+
+        CHECK(vn >= 15 && vn <= FBSD_SMAP_MAX,
+              "unexpected smap count %zu for vram_gb=%d", vn, vgb);
+
+        /* Entries must be strictly non-overlapping and ascending. */
+        for (size_t i = 0; i < vn; i++) {
+            CHECK(vmap[i].length > 0, "zero-length smap entry %zu", i);
+            if (i > 0) {
+                CHECK(vmap[i].base >= vmap[i - 1].base + vmap[i - 1].length,
+                      "overlapping smap entries %zu and %zu for vram_gb=%d",
+                      i - 1, i, vgb);
+            }
+            if (vmap[i].type == FBSD_SMAP_MEMORY)
+                total_mem += vmap[i].length;
+            if (vmap[i].base == FBSD_VRAM_BASE &&
+                vmap[i].type == FBSD_SMAP_RESERVED &&
+                vmap[i].length == expected_vram)
+                saw_vram = 1;
+            if (expected_high > 0 &&
+                vmap[i].base == FBSD_VRAM_BASE + expected_vram &&
+                vmap[i].type == FBSD_SMAP_MEMORY &&
+                vmap[i].length == expected_high)
+                saw_high = 1;
+        }
+
+        CHECK(saw_vram, "missing VRAM reservation for vram_gb=%d", vgb);
+        if (expected_high > 0) {
+            CHECK(saw_high, "missing high RAM entry for vram_gb=%d", vgb);
+        } else {
+            CHECK(!saw_high, "unexpected high RAM entry for vram_gb=%d", vgb);
+        }
+
+        /* Low usable RAM should be ~2046 MiB + expected_high. */
+        CHECK(total_mem > (2040ULL << 20) + expected_high &&
+              total_mem < (2050ULL << 20) + expected_high,
+              "unexpected total RAM 0x%llx for vram_gb=%d",
+              (unsigned long long)total_mem, vgb);
+
+        /* Verify metadata encoding fits into the 1024-byte BSS buffer. */
+        fbsd_buf_init(&b, meta, sizeof(meta));
+        fbsd_build_metadata(&b, 0x700000, 0x900000, 0x1002000,
+                            FBSD_RB_VERBOSE, vmap, vn);
+        CHECK(!b.error && b.used == fbsd_metadata_size(vn),
+              "metadata build failed for vram_gb=%d (used=%zu)", vgb, b.used);
+    }
+
     if (failures == 0)
         printf("test_metadata: OK\n");
     return failures ? 1 : 0;

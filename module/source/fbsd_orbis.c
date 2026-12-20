@@ -115,6 +115,7 @@ static uint8_t fbsd_meta_buf[1024];
 static char fbsd_env_buf[4096];
 static char fbsd_eap_hdd_key_hex[65];
 static int fbsd_eap_hdd_key_valid;
+static int fbsd_vram_gb;
 
 /*
  * The change of the CR3 and the entry into the FreeBSD kernel.
@@ -592,6 +593,32 @@ static const char *find_char(const char *s, uint64_t len, char c)
 }
 
 /*
+ * format_hex_u64() - format a 64-bit integer as "0x<hex>" without libc.
+ */
+static void format_hex_u64(uint64_t val, char *out)
+{
+	static const char hex[] = "0123456789abcdef";
+	char tmp[16];
+	int n = 0;
+	int i;
+
+	out[0] = '0';
+	out[1] = 'x';
+	if (val == 0) {
+		out[2] = '0';
+		out[3] = '\0';
+		return;
+	}
+	while (val != 0) {
+		tmp[n++] = hex[val & 0xf];
+		val >>= 4;
+	}
+	for (i = 0; i < n; i++)
+		out[2 + i] = tmp[n - 1 - i];
+	out[2 + n] = '\0';
+}
+
+/*
  * build_env() - turn the environment text into the environment block of the
  * kernel.  The format is NUL separated "name=value" strings terminated by
  * one extra NUL (sys/kern/kern_environment.c:572).
@@ -600,6 +627,13 @@ static void build_env(struct fbsd_buf *b)
 {
 	const char *p = (const char *)fbsd_env_text;
 	uint64_t left = fbsd_env_text_size;
+	char vram_base_str[20];
+	char vram_size_str[20];
+	char vram_gb_str[2];
+	int vgb = fbsd_vram_gb;
+
+	if (vgb < FBSD_MIN_VRAM_GB || vgb > FBSD_MAX_VRAM_GB)
+		vgb = FBSD_DEFAULT_VRAM_GB;
 
 	/* the entries of the userland come first, so that they win over the
 	 * defaults (the kernel uses the first match it finds) */
@@ -607,16 +641,21 @@ static void build_env(struct fbsd_buf *b)
 		const char *nl = find_char(p, left, '\n');
 		uint64_t linelen = nl ? (uint64_t)(nl - p) : left;
 		uint64_t consumed = nl ? linelen + 1 : left;
+		uint64_t start = 0;
 
-		/* the white space at the end of the line */
+		/* trim trailing and leading whitespace */
 		while (linelen > 0 && (p[linelen - 1] == '\r' ||
 				       p[linelen - 1] == ' ' ||
 				       p[linelen - 1] == '\t'))
 			linelen--;
+		while (start < linelen && (p[start] == ' ' ||
+					   p[start] == '\t'))
+			start++;
 
-		/* only the "name=value" entries are useful */
-		if (linelen > 0 && find_char(p, linelen, '=')) {
-			fbsd_buf_put(b, p, linelen);
+		/* only non-comment "name=value" entries are useful */
+		if (linelen > start && p[start] != '#' &&
+		    find_char(p + start, linelen - start, '=')) {
+			fbsd_buf_put(b, p + start, linelen - start);
 			fbsd_buf_put(b, "\0", 1);
 		}
 
@@ -624,9 +663,16 @@ static void build_env(struct fbsd_buf *b)
 		left -= consumed;
 	}
 
-	/* the defaults */
+	/* loader-computed hardware parameters and defaults */
 	if (fbsd_eap_hdd_key_valid)
 		fbsd_env_add(b, "ps4.eap_hdd_key", fbsd_eap_hdd_key_hex);
+	format_hex_u64(FBSD_VRAM_BASE, vram_base_str);
+	format_hex_u64(fbsd_vram_size_bytes(vgb), vram_size_str);
+	vram_gb_str[0] = (char)('0' + vgb);
+	vram_gb_str[1] = '\0';
+	fbsd_env_add(b, "ps4.vram_base", vram_base_str);
+	fbsd_env_add(b, "ps4.vram_size", vram_size_str);
+	fbsd_env_add(b, "ps4.vram_gb", vram_gb_str);
 	fbsd_env_add(b, "vfs.root.mountfrom", "ext2fs:/dev/md0");
 	fbsd_env_add(b, "kern.timecounter.smp_tsc", "1");
 	fbsd_env_finish(b);
@@ -765,10 +811,19 @@ static void fbsd_boot(void)
 	}
 
 	/* 2. The memory map and the environment block. */
-	fbsd_step(FBSD_STEP_STATE, "the memory map and the environment are "
-		 "built");
+	{
+		uint64_t vram_bytes = fbsd_vram_size_bytes(fbsd_vram_gb);
+		uint64_t high_ram = FBSD_HIGH_RAM_TOTAL - vram_bytes;
 
-	smap_count = fbsd_build_smap(smap, FBSD_SMAP_MAX);
+		fbsd_step(FBSD_STEP_STATE, "memory split: ps4.vram_gb=%d "
+			 "(VRAM 0x%llx bytes @ 0x%llx, high CPU RAM 0x%llx bytes)",
+			 fbsd_vram_gb,
+			 (unsigned long long)vram_bytes,
+			 (unsigned long long)FBSD_VRAM_BASE,
+			 (unsigned long long)high_ram);
+	}
+
+	smap_count = fbsd_build_smap_vram(smap, FBSD_SMAP_MAX, fbsd_vram_gb);
 
 	fbsd_buf_init(&eb, fbsd_env_buf, sizeof(fbsd_env_buf));
 	build_env(&eb);
@@ -986,15 +1041,53 @@ static void fbsd_boot(void)
 }
 
 /*
+ * configure_vram() - move the GPU memory controller VRAM aperture out of low
+ * RAM into [FBSD_VRAM_BASE, FBSD_VRAM_BASE + vram_size) before booting FreeBSD.
+ * Matches ps4-kexec so [0x7f000000, 0x80000000) is safely reclaimed as CPU RAM.
+ */
+static void configure_vram(void)
+{
+	uint64_t mmio_base = 0xe4800000ULL;
+	uint64_t fb_base = 0x0f00000000ULL;
+	uint64_t vram_size = fbsd_vram_size_bytes(fbsd_vram_gb);
+	uint64_t fb_top = fb_base + vram_size - 1;
+
+	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2024) = 0;
+	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2c04) = 0;
+
+	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2024) =
+		(uint32_t)(((fb_top >> 24) << 16) | (fb_base >> 24));
+	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2068) =
+		(uint32_t)(FBSD_VRAM_BASE >> 22);
+	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2c04) =
+		(uint32_t)(fb_base >> 8);
+	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x5428) =
+		(uint32_t)(vram_size >> 20);
+}
+
+/*
  * setup_mtrr() - the types of the memory that the kernel expects.
+ *
+ * AMD Jaguar has 40-bit physical addresses and 8 variable MTRRs.  We mark
+ * [0, 2G) and [4G, 10G) as WB, then overlay up to two power-of-two UC MTRRs
+ * over the GPU VRAM region [4G, 4G + vram_gb * 1G) (on x86, UC overrides WB).
  */
 static void setup_mtrr(void)
 {
 #define IA32_MTRR_DEF_TYPE 0x2ff
 #define MTRR_BASE(i)      (0x200 + 2 * (i))
 #define MTRR_MASK(i)      (0x201 + 2 * (i))
+#define MTRR_MASK_1G      0xffc0000800ULL
+#define MTRR_MASK_2G      0xff80000800ULL
+#define MTRR_MASK_4G      0xff00000800ULL
 
 	uint64_t cr0 = cr0_read();
+	int vgb = fbsd_vram_gb;
+	int next_mtrr = 3;
+	int i;
+
+	if (vgb < FBSD_MIN_VRAM_GB || vgb > FBSD_MAX_VRAM_GB)
+		vgb = FBSD_DEFAULT_VRAM_GB;
 
 	disable_interrupts();
 	cr0_write((cr0 | CR0_CD) & (~(uint64_t)CR0_NW));
@@ -1004,14 +1097,60 @@ static void setup_mtrr(void)
 	wrmsr(IA32_MTRR_DEF_TYPE, 0);	/* the MTRRs are disabled */
 
 	/* the low memory (0GB-2GB) is WB */
-	wrmsr(MTRR_BASE(0), 0x0000000006);
-	wrmsr(MTRR_MASK(0), 0xff80000800);
+	wrmsr(MTRR_BASE(0), 0x0000000006ULL);
+	wrmsr(MTRR_MASK(0), MTRR_MASK_2G);
 	/* the high memory (4GB-8GB) is WB */
-	wrmsr(MTRR_BASE(1), 0x0100000006);
-	wrmsr(MTRR_MASK(1), 0xff00000800);
+	wrmsr(MTRR_BASE(1), 0x0100000006ULL);
+	wrmsr(MTRR_MASK(1), MTRR_MASK_4G);
 	/* the high memory (8GB-10GB) is WB */
-	wrmsr(MTRR_BASE(2), 0x0200000006);
-	wrmsr(MTRR_MASK(2), 0xff80000800);
+	wrmsr(MTRR_BASE(2), 0x0200000006ULL);
+	wrmsr(MTRR_MASK(2), MTRR_MASK_2G);
+
+	/* overlay GPU VRAM [4GB, 4GB + vram_gb*1GB) as UC using valid power-of-2 ranges */
+	switch (vgb) {
+	case 1:
+		wrmsr(MTRR_BASE(3), 0x0100000000ULL);
+		wrmsr(MTRR_MASK(3), MTRR_MASK_1G);
+		next_mtrr = 4;
+		break;
+	case 2:
+		wrmsr(MTRR_BASE(3), 0x0100000000ULL);
+		wrmsr(MTRR_MASK(3), MTRR_MASK_2G);
+		next_mtrr = 4;
+		break;
+	case 3:
+		wrmsr(MTRR_BASE(3), 0x0100000000ULL);
+		wrmsr(MTRR_MASK(3), MTRR_MASK_2G);
+		wrmsr(MTRR_BASE(4), 0x0180000000ULL);
+		wrmsr(MTRR_MASK(4), MTRR_MASK_1G);
+		next_mtrr = 5;
+		break;
+	case 4:
+		wrmsr(MTRR_BASE(3), 0x0100000000ULL);
+		wrmsr(MTRR_MASK(3), MTRR_MASK_4G);
+		next_mtrr = 4;
+		break;
+	case 5:
+		wrmsr(MTRR_BASE(3), 0x0100000000ULL);
+		wrmsr(MTRR_MASK(3), MTRR_MASK_4G);
+		wrmsr(MTRR_BASE(4), 0x0200000000ULL);
+		wrmsr(MTRR_MASK(4), MTRR_MASK_1G);
+		next_mtrr = 5;
+		break;
+	default: /* 6 GiB (covers all high GDDR5 up to 0x280000000) */
+		wrmsr(MTRR_BASE(3), 0x0100000000ULL);
+		wrmsr(MTRR_MASK(3), MTRR_MASK_4G);
+		wrmsr(MTRR_BASE(4), 0x0200000000ULL);
+		wrmsr(MTRR_MASK(4), MTRR_MASK_2G);
+		next_mtrr = 5;
+		break;
+	}
+
+	/* clear any unused variable MTRRs left behind by Orbis */
+	for (i = next_mtrr; i < 8; i++) {
+		wrmsr(MTRR_BASE(i), 0);
+		wrmsr(MTRR_MASK(i), 0);
+	}
 
 	wbinvd();
 	cr3_write(cr3_read());
@@ -1022,6 +1161,9 @@ static void setup_mtrr(void)
 #undef IA32_MTRR_DEF_TYPE
 #undef MTRR_BASE
 #undef MTRR_MASK
+#undef MTRR_MASK_1G
+#undef MTRR_MASK_2G
+#undef MTRR_MASK_4G
 }
 
 /*
@@ -1101,6 +1243,9 @@ static void fbsd_cpu_quiesce_gate(void *arg)
 	*(volatile uint64_t *)fbsd_phys_ptr(0xd0382140) = 0;
 	*(volatile uint64_t *)fbsd_phys_ptr(0xd0382160) = 0;
 
+	/* move GPU VRAM aperture to high GDDR5 before resetting GPU rings */
+	configure_vram();
+
 	/* the GPU is reset */
 	*(volatile uint64_t *)fbsd_phys_ptr(0xe48086d8) = 0x15000000;
 	*(volatile uint64_t *)fbsd_phys_ptr(0xe4808234) = 0x50000000;
@@ -1173,6 +1318,13 @@ int fbsd_hook_icc_query_nowait(uint8_t *icc_msg)
 	fbsd_fix_acpi_tables(fbsd_phys_ptr(0xe0000), 0xe0000);
 
 	fbsd_step(FBSD_STEP_ACPI, "the ACPI tables are fixed");
+
+	/*
+	 * Parse ps4.vram_gb from env.txt BEFORE smp_rendezvous so every CPU
+	 * programs identical MTRRs in fbsd_cpu_quiesce_gate().
+	 */
+	fbsd_vram_gb = fbsd_parse_vram_gb((const char *)fbsd_env_text,
+					  (size_t)fbsd_env_text_size);
 
 	/*
 	 * The transition to the boot processor and the stop of the other

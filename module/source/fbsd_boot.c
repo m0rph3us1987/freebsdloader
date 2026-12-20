@@ -191,57 +191,148 @@ int fbsd_place_image(void *phys, const void *image, size_t image_size,
 }
 
 /*
- * fbsd_build_smap()
- *
- * The low 2 GiB structure of the Linux payload's FW 1.01 map, with the
- * hardware holes kept as RESERVED.
- *
- * The range [0x680000, 0x700000) is the hole of the direct map of the
- * kernel of the console: the console does not map it, so the loader
- * cannot write the image there and the kernel must not use it either (the
- * kernel writes to every MEMORY range during its memory test,
- * sys/amd64/amd64/machdep.c:1532).  The kernel writes to every MEMORY
- * range during the memory test (sys/amd64/amd64/machdep.c:1540-1590), so
- * the map has to describe real RAM only.  A segment starting at 0 is
- * mandatory (the kernel derives basemem from it).
+ * fbsd_vram_size_bytes() - return the GPU VRAM reservation size in bytes for
+ * vram_gb (clamped to 1..6).  vram_gb == 6 reserves the entire 6128 MiB high
+ * GDDR5 region (leaving ~2 GiB low RAM for FreeBSD).
  */
-size_t fbsd_build_smap(struct fbsd_bios_smap *smap, size_t max_entries)
+u64 fbsd_vram_size_bytes(int vram_gb)
+{
+    if (vram_gb < FBSD_MIN_VRAM_GB)
+        vram_gb = FBSD_MIN_VRAM_GB;
+    if (vram_gb >= FBSD_MAX_VRAM_GB)
+        return FBSD_HIGH_RAM_TOTAL;
+    return ((u64)vram_gb) << 30;
+}
+
+/*
+ * fbsd_parse_vram_gb() - extract "ps4.vram_gb=<N>" from env.txt text.
+ */
+int fbsd_parse_vram_gb(const char *env_text, size_t env_len)
+{
+    static const char key[] = "ps4.vram_gb=";
+    const size_t key_len = sizeof(key) - 1;
+    const char *p = env_text;
+    size_t left = env_len;
+    int result = FBSD_DEFAULT_VRAM_GB;
+
+    while (p != NULL && left > 0) {
+        size_t linelen = 0;
+        size_t consumed;
+        size_t start = 0;
+
+        while (linelen < left && p[linelen] != '\n')
+            linelen++;
+        consumed = (linelen < left) ? linelen + 1 : left;
+
+        while (linelen > 0 && (p[linelen - 1] == '\r' ||
+                               p[linelen - 1] == ' ' ||
+                               p[linelen - 1] == '\t'))
+            linelen--;
+        while (start < linelen && (p[start] == ' ' || p[start] == '\t'))
+            start++;
+
+        if (linelen - start > key_len &&
+            fbsd_memcmp(p + start, key, key_len) == 0) {
+            size_t pos = start + key_len;
+            int val = 0;
+            int digits = 0;
+
+            while (pos < linelen && p[pos] >= '0' && p[pos] <= '9') {
+                if (val < 100)
+                    val = val * 10 + (p[pos] - '0');
+                digits++;
+                pos++;
+            }
+            if (digits > 0 && pos == linelen) {
+                if (val < FBSD_MIN_VRAM_GB)
+                    val = FBSD_MIN_VRAM_GB;
+                if (val > FBSD_MAX_VRAM_GB)
+                    val = FBSD_MAX_VRAM_GB;
+                result = val;
+            }
+        }
+
+        p += consumed;
+        left -= consumed;
+    }
+
+    return result;
+}
+
+/*
+ * fbsd_build_smap_vram()
+ *
+ * Full PS4 8 GiB unified GDDR5 memory map (matching ps4-kexec's hardware map):
+ *
+ *  - Low 2 GiB [0x0000000000, 0x0080000000): ~2046 MiB usable FreeBSD RAM,
+ *    preserving the console firmware / Orbis DMAP holes ([0x400000, 0x480000),
+ *    [0x680000, 0x700000)) and ACPI tables, and reclaiming [0x7f000000,
+ *    0x80000000) (16 MiB) once the GPU aperture is moved to 0x100000000.
+ *  - PCIe / MMIO hole [0x0080000000, 0x0100000000): 2 GiB RESERVED.
+ *  - High GDDR5 [0x0100000000, 0x027f000000) (6128 MiB):
+ *      - [0x0100000000, 0x0100000000 + vram_size): RESERVED for GPU VRAM
+ *      - [0x0100000000 + vram_size, 0x027f000000): usable FreeBSD RAM
+ *        (empty when vram_gb == 6).
+ */
+size_t fbsd_build_smap_vram(struct fbsd_bios_smap *smap, size_t max_entries,
+                            int vram_gb)
 {
     static const struct {
         u64 base;
         u64 length;
         u32 type;
-    } map[] = {
+    } low_map[] = {
         { 0x0000000000ULL, 0x0000008000ULL, FBSD_SMAP_MEMORY       },
         { 0x0000008000ULL, 0x0000078000ULL, FBSD_SMAP_RESERVED     },
         { 0x0000080000ULL, 0x000001a000ULL, FBSD_SMAP_MEMORY       },
         { 0x000009a000ULL, 0x0000026000ULL, FBSD_SMAP_RESERVED     },
         { 0x00000e0000ULL, 0x0000010000ULL, FBSD_SMAP_ACPI_RECLAIM },
-        { 0x0000100000ULL, 0x00580000ULL, FBSD_SMAP_MEMORY       },
-        { 0x0000680000ULL, 0x00080000ULL, FBSD_SMAP_RESERVED     },
-        { 0x0000700000ULL, 0x00390000ULL, FBSD_SMAP_MEMORY       },
-        { 0x04000000ULL, 0x00800000ULL, FBSD_SMAP_RESERVED       },
-        { 0x04800000ULL, 0x02000000ULL, FBSD_SMAP_MEMORY         },
-        { 0x06800000ULL, 0x00800000ULL, FBSD_SMAP_RESERVED       },
-        { 0x07000000ULL, 0x06efe8000ULL, FBSD_SMAP_MEMORY         },
-        { 0x7efe8000ULL, 0x00008000ULL, FBSD_SMAP_ACPI_NVS       },
-        { 0x7eff0000ULL, 0x00010000ULL, FBSD_SMAP_ACPI_RECLAIM   },
+        { 0x0000100000ULL, 0x0000300000ULL, FBSD_SMAP_MEMORY       },
+        { 0x0000400000ULL, 0x0000080000ULL, FBSD_SMAP_RESERVED     },
+        { 0x0000480000ULL, 0x0000200000ULL, FBSD_SMAP_MEMORY       },
+        { 0x0000680000ULL, 0x0000080000ULL, FBSD_SMAP_RESERVED     },
+        { 0x0000700000ULL, 0x007e8e8000ULL, FBSD_SMAP_MEMORY       },
+        { 0x007efe8000ULL, 0x0000008000ULL, FBSD_SMAP_ACPI_NVS     },
+        { 0x007eff0000ULL, 0x0000010000ULL, FBSD_SMAP_ACPI_RECLAIM },
+        { 0x007f000000ULL, 0x0001000000ULL, FBSD_SMAP_MEMORY       },
+        { 0x0080000000ULL, 0x0080000000ULL, FBSD_SMAP_RESERVED     },
     };
-    size_t n = sizeof(map) / sizeof(map[0]);
+    size_t low_n = sizeof(low_map) / sizeof(low_map[0]);
+    size_t n = 0;
     size_t i;
+    u64 vram_size;
 
     if (smap == NULL)
         return 0;
-    if (n > max_entries)
-        n = max_entries;
 
-    for (i = 0; i < n; i++) {
-        smap[i].base = map[i].base;
-        smap[i].length = map[i].length;
-        smap[i].type = map[i].type;
+    for (i = 0; i < low_n && n < max_entries; i++) {
+        smap[n].base = low_map[i].base;
+        smap[n].length = low_map[i].length;
+        smap[n].type = low_map[i].type;
+        n++;
+    }
+
+    vram_size = fbsd_vram_size_bytes(vram_gb);
+    if (n < max_entries) {
+        smap[n].base = FBSD_VRAM_BASE;
+        smap[n].length = vram_size;
+        smap[n].type = FBSD_SMAP_RESERVED;
+        n++;
+    }
+
+    if (vram_size < FBSD_HIGH_RAM_TOTAL && n < max_entries) {
+        smap[n].base = FBSD_VRAM_BASE + vram_size;
+        smap[n].length = FBSD_HIGH_RAM_TOTAL - vram_size;
+        smap[n].type = FBSD_SMAP_MEMORY;
+        n++;
     }
 
     return n;
+}
+
+size_t fbsd_build_smap(struct fbsd_bios_smap *smap, size_t max_entries)
+{
+    return fbsd_build_smap_vram(smap, max_entries, FBSD_DEFAULT_VRAM_GB);
 }
 
 /*

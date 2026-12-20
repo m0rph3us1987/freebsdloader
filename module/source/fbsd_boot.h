@@ -124,6 +124,25 @@ struct fbsd_bios_smap {
 #define FBSD_MAX_SEGMENTS        16
 #define FBSD_SMAP_MAX            32
 
+/*
+ * PS4 8 GiB unified GDDR5 high-memory split above the 2 GiB PCIe MMIO hole:
+ *
+ *   [0x0000000000, 0x0080000000)  ~2.0 GiB low GDDR5 (always FreeBSD RAM)
+ *   [0x0080000000, 0x0100000000)   2.0 GiB PCIe / MMIO hole (reserved)
+ *   [0x0100000000, 0x027f000000)  ~6.0 GiB (6128 MiB) high GDDR5 split between
+ *                                 GPU VRAM (at 0x100000000) and optional high
+ *                                 FreeBSD RAM above VRAM.
+ *
+ * Default ps4.vram_gb=6 keeps ~2 GiB usable RAM for FreeBSD and reserves all
+ * 6128 MiB of high GDDR5 for the GPU.  Setting ps4.vram_gb=1..5 in env.txt
+ * exposes the remaining high GDDR5 as usable FreeBSD system RAM.
+ */
+#define FBSD_VRAM_BASE           0x0100000000ULL
+#define FBSD_HIGH_RAM_TOTAL      0x017f000000ULL   /* 6128 MiB */
+#define FBSD_MIN_VRAM_GB         1
+#define FBSD_MAX_VRAM_GB         6
+#define FBSD_DEFAULT_VRAM_GB     6
+
 struct fbsd_segment {
     u64 vaddr;
     u64 paddr;
@@ -217,8 +236,28 @@ int fbsd_place_image(void *phys, const void *image, size_t image_size,
                      const struct fbsd_elf_info *elf);
 
 /*
- * fbsd_build_smap() - fill in the conservative memory map and return the
- * number of entries written.
+ * fbsd_parse_vram_gb() - parse "ps4.vram_gb=<1..6>" from env.txt text,
+ * clamping to [FBSD_MIN_VRAM_GB, FBSD_MAX_VRAM_GB] and defaulting to
+ * FBSD_DEFAULT_VRAM_GB.
+ */
+int fbsd_parse_vram_gb(const char *env_text, size_t env_len);
+
+/*
+ * fbsd_vram_size_bytes() - return the GPU VRAM carve-out size in bytes for
+ * a given vram_gb setting (1..6).
+ */
+u64 fbsd_vram_size_bytes(int vram_gb);
+
+/*
+ * fbsd_build_smap_vram() - fill in the PS4 8 GiB GDDR5 memory map with the
+ * requested GPU VRAM reservation (1..6 GiB) and return the entry count.
+ */
+size_t fbsd_build_smap_vram(struct fbsd_bios_smap *smap, size_t max_entries,
+                            int vram_gb);
+
+/*
+ * fbsd_build_smap() - fill in the default PS4 memory map (FBSD_DEFAULT_VRAM_GB)
+ * and return the number of entries written.
  */
 size_t fbsd_build_smap(struct fbsd_bios_smap *smap, size_t max_entries);
 
