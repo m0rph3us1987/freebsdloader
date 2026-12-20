@@ -10,8 +10,8 @@ Zero external SDK dependencies — builds with standard Linux `gcc`, `objcopy`,
 
 - **`payload/`** — Userland GoldHEN payload (`fbsdloader.bin` / `fbsdloader.elf`):
   - Escalates privileges via syscall 11 (`kexec`) to escape the Orbis sandbox.
-  - Loads `kernel.image` (and optional `env.txt`) from `/mnt/usb0/`, `/mnt/usb1/`,
-    or `/data/freebsd/boot/`.
+  - Loads `kernel.image` (and optional `env.txt`) from `/data/freebsd/`
+    (with fallback to `/mnt/usb0/` and `/mnt/usb1/`).
   - Enables RWX `kmem_alloc` on FW 12.00, copies the embedded kernel module into
     executable kernel memory, and initializes it.
   - Passes `kernel.image` and `env.txt` to the module via syscall `153`.
@@ -76,8 +76,8 @@ aperture before handover, and exports `ps4.vram_gb`, `ps4.vram_base`, and
 
 ## Deploying to PS4 (FW 12.00)
 
-1. Place `kernel.image` (and optionally `env.txt`) on a USB drive root
-   (`/mnt/usb0/kernel.image`) or internal HDD (`/data/freebsd/boot/kernel.image`).
+1. Place `kernel.image` (and optionally `env.txt`, `install.img` / `system.img`)
+   on internal HDD (`/data/freebsd/`) or fallback USB drive root (`/mnt/usb0/`).
 2. Send `fbsdloader.bin` to GoldHEN's BinLoader server (port 9020):
 
 ```sh

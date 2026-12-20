@@ -1,10 +1,11 @@
 /*
  * main.c - standalone userland PS4 FreeBSD loader payload (FW 12.00)
  *
- * Reads kernel.image (and optional env.txt) from /mnt/usb0, /mnt/usb1, or
- * /data/freebsd/boot/, copies the embedded kernel-resident boot module into
- * executable Orbis kernel memory, hands over kernel.image via syscall 153,
- * and triggers a clean Orbis shutdown where the FreeBSD handover executes.
+ * Reads kernel.image (and optional env.txt) from /data/freebsd/ (with
+ * fallback to /mnt/usb0/ and /mnt/usb1/), copies the embedded kernel-resident
+ * boot module into executable Orbis kernel memory, hands over kernel.image
+ * via syscall 153, and triggers a clean Orbis shutdown where the FreeBSD
+ * handover executes.
  *
  * Copyright (C) 2024-2026 fbsdloader authors
  *
@@ -19,7 +20,7 @@
 #include "ps4_syscalls.h"
 
 #ifndef HDD_BOOT_PATH
-#define HDD_BOOT_PATH "/data/freebsd/boot/"
+#define HDD_BOOT_PATH "/data/freebsd/"
 #endif
 
 static void log_str(const char *msg)
@@ -137,7 +138,7 @@ static void touch_pages(void)
 
 /*
  * Kernel-mode callback (via syscall 11): escalate credentials and escape the
- * sandbox/jail so /mnt/usb0 and /data/freebsd/boot/ are readable.
+ * sandbox/jail so /data/freebsd/ and /mnt/usb0 are readable.
  *
  * Offsets match PS4 Orbis FW 12.00 (struct thread / proc / ucred / filedesc).
  */
@@ -250,15 +251,15 @@ int main(int argc, char **argv)
 	/* Make all payload & embedded module pages resident before kexec */
 	touch_pages();
 
-	/* Escape sandbox/jail so USB and /data/freebsd/boot are accessible */
+	/* Escape sandbox/jail so /data/freebsd/ and USB are accessible */
 	ps4_kexec((void *)kernel_get_root, NULL);
 
 	log_str("[fbsdloader 1] looking for kernel.image\n");
-	if (read_file("/mnt/usb0/kernel.image", &image, &image_size) &&
-	    read_file("/mnt/usb1/kernel.image", &image, &image_size) &&
-	    read_file(HDD_BOOT_PATH "kernel.image", &image, &image_size)) {
-		log_str("[fbsdloader 1] kernel.image not found (/mnt/usb0, "
-			"/mnt/usb1, " HDD_BOOT_PATH ")\n");
+	if (read_file(HDD_BOOT_PATH "kernel.image", &image, &image_size) &&
+	    read_file("/mnt/usb0/kernel.image", &image, &image_size) &&
+	    read_file("/mnt/usb1/kernel.image", &image, &image_size)) {
+		log_str("[fbsdloader 1] kernel.image not found (" HDD_BOOT_PATH
+			", /mnt/usb0/, /mnt/usb1/)\n");
 		send_notification("FreeBSD loader: kernel.image not found");
 		return 1;
 	}
@@ -267,9 +268,9 @@ int main(int argc, char **argv)
 	log_str(" bytes\n");
 
 	log_str("[fbsdloader 3] looking for optional env.txt\n");
-	if (read_file("/mnt/usb0/env.txt", &env, &env_size) &&
-	    read_file("/mnt/usb1/env.txt", &env, &env_size) &&
-	    read_file(HDD_BOOT_PATH "env.txt", &env, &env_size)) {
+	if (read_file(HDD_BOOT_PATH "env.txt", &env, &env_size) &&
+	    read_file("/mnt/usb0/env.txt", &env, &env_size) &&
+	    read_file("/mnt/usb1/env.txt", &env, &env_size)) {
 		env = NULL;
 		env_size = 0;
 	}
