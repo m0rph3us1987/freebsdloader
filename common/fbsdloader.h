@@ -24,9 +24,10 @@ struct fbsd_loader_args {
 };
 
 /*
- * The FreeBSD kernel image is placed in low physical memory starting at
- * 0x1000. Everything still running during the copy must live above this limit.
+ * The FreeBSD kernel image is placed in low physical memory (at 0x700000 for
+ * FreeBSD 9.3, or relocated to 0x800000 for FreeBSD 12+/15+). Everything still
+ * running during the copy must live above this limit.
  */
-#define FBSD_IMAGE_LIMIT         0x1000000ULL
+#define FBSD_IMAGE_LIMIT         0x4000000ULL
 
 #endif /* FBSDLOADER_H */

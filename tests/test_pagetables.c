@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../source/fbsd_boot.h"
+#include "fbsd_boot.h"
 
 static int failures;
 
@@ -140,6 +140,63 @@ int main(void)
         CHECK((extra_pt[pti] & 0xffffffffff000ULL) == (stub_pa & ~0xfffULL) &&
               (extra_pt[pti] & FBSD_PG_V),
               "PT[%llu] for KASLR stub is wrong", (unsigned long long)pti);
+    }
+
+    /*
+     * FreeBSD 12+/15+ relocated KVA mapping (KERNLOAD=0x200000 -> 0x800000):
+     *   - kpd[0] maps PA 0 (compat hole)
+     *   - kpd[1] maps kernphys (0x800000) so amd64_loadaddr() reads 0x800000
+     *   - KERNSTART + offset translates to kernphys + offset
+     */
+    {
+        const u64 kernphys = FBSD_KERNPHYS_RELOC;
+        const u64 reloc_kernend = 0x2605000ULL;
+        const u64 reloc_first = reloc_kernend + FBSD_STAGING_SLOP;
+        const u64 meta_pa = 0x2604000ULL;
+        const u64 modulep_arg = (meta_pa - kernphys) + FBSD_KERNLOAD_RELOC;
+        const u64 kernend_arg = reloc_kernend - kernphys;
+        const u64 kva_meta = FBSD_KERNBASE + modulep_arg;
+        const u64 kva_kstack = (kernend_arg + kernphys) - kernphys +
+                               (FBSD_KERNBASE + FBSD_KERNLOAD_RELOC);
+        u64 rnpd;
+
+        memset(tables, 0xff, sizeof(tables));
+        CHECK(fbsd_build_pagetables_reloc(tables, base, kernphys, reloc_first,
+                                          FBSD_PML4_DMAP, 0, 0, &pt) == 0,
+              "relocated pagetable build failed");
+        CHECK((kpd[0] & 0xfffffffe00000ULL) == 0 && (kpd[0] & FBSD_PG_PS) &&
+              (kpd[0] & FBSD_PG_V), "relocated kpd[0] compat hole is wrong");
+        CHECK((kpd[1] & 0xfffffffe00000ULL) == kernphys &&
+              (kpd[1] & FBSD_PG_PS) && (kpd[1] & FBSD_PG_V),
+              "relocated kpd[1] (amd64_loadaddr) is wrong");
+
+        rnpd = 1 + fbsd_pd_count(reloc_first - kernphys);
+        for (i = 1; i < rnpd; i++) {
+            CHECK((kpd[i] & 0xfffffffe00000ULL) == kernphys + ((i - 1) << 21),
+                  "relocated kpd[%llu] is wrong", (unsigned long long)i);
+        }
+        CHECK((kpd[rnpd] & FBSD_PG_V) == 0,
+              "relocated kpd maps beyond [kernphys, first)");
+
+        /* Translate modulep_arg + KERNBASE -> meta_pa */
+        {
+            u64 pdi = (kva_meta >> 21) & 511;
+            u64 pa = (kpd[pdi] & 0xfffffffe00000ULL) + (kva_meta & 0x1fffffULL);
+            CHECK(pa == meta_pa,
+                  "modulep VA 0x%llx mapped to 0x%llx (expected 0x%llx)",
+                  (unsigned long long)kva_meta, (unsigned long long)pa,
+                  (unsigned long long)meta_pa);
+        }
+
+        /* Translate thread0.td_kstack VA -> reloc_kernend */
+        {
+            u64 pdi = (kva_kstack >> 21) & 511;
+            u64 pa = (kpd[pdi] & 0xfffffffe00000ULL) + (kva_kstack & 0x1fffffULL);
+            CHECK(pa == reloc_kernend,
+                  "td_kstack VA 0x%llx mapped to 0x%llx (expected 0x%llx)",
+                  (unsigned long long)kva_kstack, (unsigned long long)pa,
+                  (unsigned long long)reloc_kernend);
+        }
     }
 
     if (failures == 0)

@@ -148,6 +148,25 @@ int fbsd_parse_elf(const void *image, size_t image_size,
     out->image_size = image_size;
     out->nseg = nseg;
 
+    /*
+     * Modern FreeBSD amd64 kernels (12+/15+) link at KERNLOAD = 2 MiB and
+     * support arbitrary 2 MiB-aligned physical relocation via amd64_loadaddr().
+     * Relocate them to FBSD_KERNPHYS_RELOC (8 MiB) so they sit cleanly above
+     * the PS4 Orbis DMAP holes at [0x400000, 0x480000) and [0x680000, 0x700000).
+     */
+    if (load_paddr == FBSD_KERNLOAD_RELOC) {
+        u64 delta = FBSD_KERNPHYS_RELOC - FBSD_KERNLOAD_RELOC;
+
+        if (image_end > FBSD_IDENTITY_LIMIT - delta)
+            return -1;
+        for (i = 0; i < nseg; i++)
+            out->seg[i].paddr += delta;
+        out->load_paddr = FBSD_KERNPHYS_RELOC;
+        out->image_end = image_end + delta;
+        out->reloc_delta = delta;
+        out->relocated = 1;
+    }
+
     /* The entry point has to be inside one of the loaded segments. */
     for (i = 0; i < nseg; i++) {
         if (out->entry >= out->seg[i].vaddr &&
@@ -427,7 +446,7 @@ void fbsd_build_metadata(struct fbsd_buf *b, u64 image_phys, u64 image_size,
     u32 end[2];
 
     md_str(b, FBSD_MODINFO_NAME, "kernel");
-    md_str(b, FBSD_MODINFO_TYPE, "elf64 kernel");
+    md_str(b, FBSD_MODINFO_TYPE, "elf kernel");
     md_u64(b, FBSD_MODINFO_ADDR, image_phys);
     md_u64(b, FBSD_MODINFO_SIZE, image_size);
     md_u32(b, FBSD_MODINFO_METADATA | FBSD_MODINFOMD_HOWTO, howto);
@@ -460,8 +479,8 @@ size_t fbsd_metadata_size(size_t smap_count)
 
     /* MODINFO_NAME "kernel" */
     size += 8 + roundup_u64(fbsd_strlen("kernel") + 1, 8);
-    /* MODINFO_TYPE "elf64 kernel" */
-    size += 8 + roundup_u64(fbsd_strlen("elf64 kernel") + 1, 8);
+    /* MODINFO_TYPE "elf kernel" */
+    size += 8 + roundup_u64(fbsd_strlen("elf kernel") + 1, 8);
     /* MODINFO_ADDR */
     size += 8 + roundup_u64(sizeof(u64), 8);
     /* MODINFO_SIZE */
@@ -509,7 +528,24 @@ int fbsd_plan_layout(const struct fbsd_elf_info *elf, size_t smap_count,
     out->env_paddr = env;
     out->meta_paddr = meta;
     out->kernend = kernend;
-    out->first = kernend + FBSD_KERNEL_RESERVE;
+
+    if (elf->relocated) {
+        out->first = kernend + FBSD_STAGING_SLOP;
+        out->kernphys = elf->load_paddr;
+        out->modulep_arg = (meta - elf->load_paddr) + FBSD_KERNLOAD_RELOC;
+        out->kernend_arg = kernend - elf->load_paddr;
+        out->envp_arg = (env - elf->load_paddr) + FBSD_KERNLOAD_RELOC;
+        out->modinfo_addr = FBSD_KERNLOAD_RELOC;
+        out->modinfo_size = elf->image_end - elf->load_paddr;
+    } else {
+        out->first = kernend + FBSD_KERNEL_RESERVE;
+        out->kernphys = 0;
+        out->modulep_arg = meta;
+        out->kernend_arg = kernend;
+        out->envp_arg = env;
+        out->modinfo_addr = elf->load_paddr;
+        out->modinfo_size = elf->image_size;
+    }
 
     if (out->first > FBSD_IDENTITY_LIMIT)
         return -1;
@@ -530,9 +566,9 @@ int fbsd_plan_layout(const struct fbsd_elf_info *elf, size_t smap_count,
  *  - the direct map (PML4[508]) to stay usable, the loader itself runs
  *    from it.
  */
-int fbsd_build_pagetables(void *mem, u64 base_phys, u64 first,
-                          u64 dmap_pml4i, u64 extra_va, u64 extra_phys,
-                          struct fbsd_pagetables *out)
+int fbsd_build_pagetables_reloc(void *mem, u64 base_phys, u64 kernphys,
+                                u64 first, u64 dmap_pml4i, u64 extra_va,
+                                u64 extra_phys, struct fbsd_pagetables *out)
 {
     u8 *base = mem;
     u64 *pml4;
@@ -591,12 +627,30 @@ int fbsd_build_pagetables(void *mem, u64 base_phys, u64 first,
     /* PDP[510] is the kernel slot: KERNBASE == KVADDR(511, 510, 0, 0). */
     kpdp[FBSD_PDP_KVA] = out->kpd_phys | FBSD_PG_RW | FBSD_PG_V | FBSD_PG_U;
 
-    /* 2 MiB identity pages covering [0, first). */
-    npd = fbsd_pd_count(first);
-    if (npd > 512)
-        return -1;
-    for (i = 0; i < npd; i++)
-        kpd[i] = (i << 21) | FBSD_PG_RW | FBSD_PG_V | FBSD_PG_PS;
+    if (kernphys != 0) {
+        /*
+         * FreeBSD 12+/15+ relocated KVA mapping (matches loader.efi):
+         *   kpd[0] maps PA 0 (compat hole at KERNBASE)
+         *   kpd[1..] maps [kernphys, first) starting at KERNSTART (KERNBASE+2M)
+         * amd64_loadaddr() reads kpd[1] to discover kernphys.
+         */
+        if ((kernphys & 0x1fffffULL) != 0 || first <= kernphys)
+            return -1;
+        npd = 1 + fbsd_pd_count(first - kernphys);
+        if (npd > 512)
+            return -1;
+        kpd[0] = FBSD_PG_RW | FBSD_PG_V | FBSD_PG_PS;
+        for (i = 1; i < npd; i++)
+            kpd[i] = (kernphys + ((i - 1) << 21)) |
+                     FBSD_PG_RW | FBSD_PG_V | FBSD_PG_PS;
+    } else {
+        /* 2 MiB identity pages covering [0, first) for FreeBSD 9.3. */
+        npd = fbsd_pd_count(first);
+        if (npd > 512)
+            return -1;
+        for (i = 0; i < npd; i++)
+            kpd[i] = (i << 21) | FBSD_PG_RW | FBSD_PG_V | FBSD_PG_PS;
+    }
 
     /*
      * One more page for the stub of the text of the kernel of the console
@@ -630,4 +684,12 @@ int fbsd_build_pagetables(void *mem, u64 base_phys, u64 first,
     }
 
     return 0;
+}
+
+int fbsd_build_pagetables(void *mem, u64 base_phys, u64 first,
+                          u64 dmap_pml4i, u64 extra_va, u64 extra_phys,
+                          struct fbsd_pagetables *out)
+{
+    return fbsd_build_pagetables_reloc(mem, base_phys, 0, first, dmap_pml4i,
+                                       extra_va, extra_phys, out);
 }

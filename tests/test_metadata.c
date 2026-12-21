@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../source/fbsd_boot.h"
+#include "fbsd_boot.h"
 
 static int failures;
 
@@ -123,8 +123,8 @@ int main(void)
     CHECK(b.used > 0 && b.used <= sizeof(meta), "bad metadata size %zu",
           b.used);
 
-    /* The kernel looks the kernel module up by type. */
-    kmdp = preload_search_by_type("elf64 kernel", meta);
+    /* The kernel looks the kernel module up by type ("elf kernel" in 9.3 & 15). */
+    kmdp = preload_search_by_type("elf kernel", meta);
     CHECK(kmdp != NULL, "the kernel module was not found");
     if (kmdp == NULL)
         return 1;

@@ -101,11 +101,12 @@ static struct {
 /* the base of the direct map of the kernel */
 uint64_t fbsd_dmap_base;
 
-/* the image of the FreeBSD kernel and the environment, in the kernel */
+/* the image of the FreeBSD kernel, environment, and page tables, in the kernel */
 static void *fbsd_image;
 static uint64_t fbsd_image_size;
 static void *fbsd_env_text;
 static uint64_t fbsd_env_text_size;
+static void *fbsd_pt_mem;
 
 /* the number of the CPUs that are stopped */
 static volatile int fbsd_halted_cpus;
@@ -258,7 +259,8 @@ int fbsd_orbis_init(void)
 	return 0;
 }
 
-void *fbsd_alloc_low(uint64_t size, uint64_t low)
+static void *fbsd_alloc_range(uint64_t size, uint64_t low, uint64_t high,
+			      uint64_t align)
 {
 	vm_offset_t ret;
 
@@ -266,11 +268,17 @@ void *fbsd_alloc_low(uint64_t size, uint64_t low)
 						   size,
 						   M_ZERO | M_WAITOK,
 						   (vm_paddr_t)low,
-						   ~(vm_paddr_t)0, 1, 0,
+						   (vm_paddr_t)high,
+						   (vm_paddr_t)align, 0,
 						   VM_MEMATTR_DEFAULT)))
 		;
 
 	return (void *)ret;
+}
+
+void *fbsd_alloc_low(uint64_t size, uint64_t low)
+{
+	return fbsd_alloc_range(size, low, ~(uint64_t)0, 1);
 }
 
 /*
@@ -553,6 +561,22 @@ int fbsd_sys_kexec(void *td, struct fbsd_loader_args *uap)
 	}
 
 	/*
+	 * Pre-allocate the FreeBSD bootstrap page tables (< 2 GiB so
+	 * amd64_loadaddr() can walk %cr3 via the 4 GiB identity map) while
+	 * Orbis is still running normally, avoiding any kernel heap
+	 * allocations after APs are halted and interrupts are disabled.
+	 */
+	fbsd_pt_mem = fbsd_alloc_range(FBSD_PT_PAGES * FBSD_PAGE_SIZE,
+				       FBSD_IMAGE_LIMIT,
+				       FBSD_PT_HIGH_LIMIT, FBSD_PAGE_SIZE);
+	if (!fbsd_pt_mem) {
+		fbsd_step(FBSD_STEP_COPY, "the page tables could not be "
+			 "allocated");
+		err = ENOMEM;
+		goto cleanup;
+	}
+
+	/*
 	 * The hook of the final shutdown function of the console: this is
 	 * where the boot happens.
 	 */
@@ -569,8 +593,10 @@ int fbsd_sys_kexec(void *td, struct fbsd_loader_args *uap)
 	return 0;
 
 cleanup:
+	fbsd_free_low(fbsd_pt_mem, FBSD_PT_PAGES * FBSD_PAGE_SIZE);
 	fbsd_free_low(fbsd_env_text, fbsd_env_text_size);
 	fbsd_free_low(fbsd_image, fbsd_image_size);
+	fbsd_pt_mem = NULL;
 	fbsd_env_text = NULL;
 	fbsd_env_text_size = 0;
 	fbsd_image = NULL;
@@ -781,13 +807,18 @@ static void fbsd_boot(void)
 		return;
 	}
 	fbsd_step(FBSD_STEP_PARSE, "the entry is 0x%llx, there are %d segments "
-		 "and the image loads at 0x%llx",
+		 "and the image loads at 0x%llx%s",
 		 (unsigned long long)elf.entry, elf.nseg,
-		 (unsigned long long)elf.load_paddr);
+		 (unsigned long long)elf.load_paddr,
+		 elf.relocated ? " (relocated from 0x200000)" : "");
 
-	if (elf.load_paddr != FBSD_KERNPHYS) {
-		fbsd_step(FBSD_STEP_PARSE, "the kernel does not load at 0x%llx",
-			  (unsigned long long)FBSD_KERNPHYS);
+	if (elf.load_paddr != FBSD_KERNPHYS &&
+	    !(elf.relocated && elf.load_paddr == FBSD_KERNPHYS_RELOC)) {
+		fbsd_step(FBSD_STEP_PARSE, "unsupported kernel load address 0x%llx "
+			  "(expected 0x%llx or 0x%llx)",
+			  (unsigned long long)elf.load_paddr,
+			  (unsigned long long)FBSD_KERNPHYS,
+			  (unsigned long long)FBSD_KERNLOAD_RELOC);
 		return;
 	}
 
@@ -801,7 +832,7 @@ static void fbsd_boot(void)
 	{
 		uint64_t self_pa = fbsd_kern_pa(ps4_image_base());
 
-		if (self_pa >= FBSD_KERNPHYS && self_pa < elf.image_end) {
+		if (self_pa >= elf.load_paddr && self_pa < elf.image_end) {
 			fbsd_step(FBSD_STEP_PARSE, "the module is at the "
 				 "physical address 0x%llx, which is where the "
 				 "kernel image goes",
@@ -838,6 +869,19 @@ static void fbsd_boot(void)
 		return;
 	}
 
+	{
+		uint64_t self_pa = fbsd_kern_pa(ps4_image_base());
+
+		if (self_pa >= layout.image_paddr && self_pa < layout.first) {
+			fbsd_step(FBSD_STEP_LAYOUT, "the module at 0x%llx "
+				 "overlaps the boot layout [0x%llx, 0x%llx)",
+				 (unsigned long long)self_pa,
+				 (unsigned long long)layout.image_paddr,
+				 (unsigned long long)layout.first);
+			return;
+		}
+	}
+
 	fbsd_step(FBSD_STEP_LAYOUT, "the image is 0x%llx-0x%llx, the scratch "
 		 "page is at 0x%llx, the environment at 0x%llx, the metadata at "
 		 "0x%llx, the kernel may allocate at 0x%llx and the first is "
@@ -851,8 +895,8 @@ static void fbsd_boot(void)
 		 (unsigned long long)layout.first);
 
 	fbsd_buf_init(&mb, fbsd_meta_buf, sizeof(fbsd_meta_buf));
-	fbsd_build_metadata(&mb, elf.load_paddr, elf.image_size,
-			    layout.env_paddr, FBSD_RB_VERBOSE, smap, smap_count);
+	fbsd_build_metadata(&mb, layout.modinfo_addr, layout.modinfo_size,
+			    layout.envp_arg, FBSD_RB_VERBOSE, smap, smap_count);
 	if (mb.error) {
 		fbsd_step(FBSD_STEP_STATE, "the metadata does not fit");
 		return;
@@ -888,24 +932,31 @@ static void fbsd_boot(void)
 		return;
 	}
 
-	tables = fbsd_alloc_low(FBSD_PT_PAGES * FBSD_PAGE_SIZE,
-				 FBSD_IMAGE_LIMIT);
+	tables = fbsd_pt_mem;
 	if (!tables) {
-		fbsd_step(FBSD_STEP_PAGES, "the page tables could not be "
-			 "allocated");
+		fbsd_step(FBSD_STEP_PAGES, "the page tables were not "
+			 "pre-allocated");
 		return;
 	}
 	tables_phys = fbsd_kern_pa((uint64_t)(uintptr_t)tables);
+	if (tables_phys < layout.first) {
+		fbsd_step(FBSD_STEP_PAGES, "the page tables at 0x%llx overlap "
+			 "the boot layout (first=0x%llx)",
+			 (unsigned long long)tables_phys,
+			 (unsigned long long)layout.first);
+		return;
+	}
 	if (tables_phys & FBSD_PAGE_MASK) {
 		uint64_t misalign = tables_phys & FBSD_PAGE_MASK;
 
 		tables_phys -= misalign;
 		tables = (uint8_t *)tables - misalign;
 	}
-	if (fbsd_build_pagetables(tables, tables_phys, layout.first,
-				  (fbsd_dmap_base >> 39) & 0x1ff,
-				  (uint64_t)(uintptr_t)stub,
-				  stub_phys, &pt) < 0) {
+	if (fbsd_build_pagetables_reloc(tables, tables_phys, layout.kernphys,
+					layout.first,
+					(fbsd_dmap_base >> 39) & 0x1ff,
+					(uint64_t)(uintptr_t)stub,
+					stub_phys, &pt) < 0) {
 		fbsd_step(FBSD_STEP_PAGES, "the page tables could not be built");
 		return;
 	}
@@ -919,7 +970,7 @@ static void fbsd_boot(void)
 	 * through it.
 	 */
 	if (fbsd_pick_window(&window, layout.image_paddr,
-			     layout.scratch_paddr) < 0) {
+			     layout.kernend - FBSD_PAGE_SIZE) < 0) {
 		fbsd_step(FBSD_STEP_SCRATCH, "the low memory of the console is "
 			 "not mapped in the kernel (the direct map is at "
 			 "0x%llx and the kernel map at 0x%llx)",
@@ -1008,13 +1059,11 @@ static void fbsd_boot(void)
 
 		SET_THUNK_ARG(fbsd_enter_entry, elf.entry);
 		SET_THUNK_ARG(fbsd_enter_gdt,
-			      (uint64_t)(uintptr_t)(scratch +
-						    FBSD_SCRATCH_GDTDESC));
+			      layout.scratch_paddr + FBSD_SCRATCH_GDTDESC);
 		SET_THUNK_ARG(fbsd_enter_stack,
-			      (uint64_t)(uintptr_t)(stack +
-						    FBSD_STACK_OFFSET));
-		SET_THUNK_ARG(fbsd_enter_modulep, layout.meta_paddr);
-		SET_THUNK_ARG(fbsd_enter_kernend, layout.kernend);
+			      layout.stack_paddr + FBSD_STACK_OFFSET);
+		SET_THUNK_ARG(fbsd_enter_modulep, layout.modulep_arg);
+		SET_THUNK_ARG(fbsd_enter_kernend, layout.kernend_arg);
 #undef SET_THUNK_ARG
 
 		/* the transition is copied into the dead stub of the kernel */
@@ -1051,6 +1100,15 @@ static void configure_vram(void)
 	uint64_t fb_base = 0x0f00000000ULL;
 	uint64_t vram_size = fbsd_vram_size_bytes(fbsd_vram_gb);
 	uint64_t fb_top = fb_base + vram_size - 1;
+
+	/* Quiesce stale Orbis GPU IH ring buffer DMA before booting FreeBSD. */
+	{
+		volatile uint32_t *ih_cntl =
+			(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x3e00);
+		*ih_cntl = *ih_cntl & ~((1u << 0) | (1u << 8));
+		*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x3e08) = 0;
+		*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x3e0c) = 0;
+	}
 
 	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2024) = 0;
 	*(volatile uint32_t *)fbsd_phys_ptr(mmio_base + 0x2c04) = 0;
@@ -1156,7 +1214,7 @@ static void setup_mtrr(void)
 	cr3_write(cr3_read());
 	wrmsr(IA32_MTRR_DEF_TYPE, (3 << 10));	/* on, the default is UC */
 	cr0_write(cr0);
-	enable_interrupts();
+	/* Keep interrupts disabled for the remainder of the handover. */
 
 #undef IA32_MTRR_DEF_TYPE
 #undef MTRR_BASE

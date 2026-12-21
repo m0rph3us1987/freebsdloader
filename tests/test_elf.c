@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../source/fbsd_boot.h"
+#include "fbsd_boot.h"
 
 static int failures;
 
@@ -29,17 +29,17 @@ static int failures;
 } while (0)
 
 /* The physical memory the loader hands over to the kernel. */
-#define PHYS_SIZE  (32 * 1024 * 1024)
+#define PHYS_SIZE  (64 * 1024 * 1024)
 
 int main(int argc, char **argv)
 {
-    static u8 image[16 * 1024 * 1024];
+    static u8 image[64 * 1024 * 1024];
     static u8 phys[PHYS_SIZE];
     struct fbsd_elf_info elf;
     FILE *f;
     size_t size;
     u64 first;
-    int i;
+    int i, entry_ok = 0;
 
     if (argc < 2) {
         printf("usage: %s <kernel.image>\n", argv[0]);
@@ -61,18 +61,21 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("entry %llx, %d segments, load vaddr %llx, load paddr %llx, "
+    printf("entry %llx, %d segments, load vaddr %llx, load paddr %llx%s, "
            "image end %llx\n",
            (unsigned long long)elf.entry, elf.nseg,
            (unsigned long long)elf.load_vaddr,
            (unsigned long long)elf.load_paddr,
+           elf.relocated ? " (relocated from 0x200000)" : "",
            (unsigned long long)elf.image_end);
 
-    /* The kernel image has to start at kernphys (ldscript.amd64:9). */
-    CHECK(elf.load_paddr == FBSD_KERNPHYS,
-          "the kernel does not load at %llx (got %llx)",
+    /* FreeBSD 9.3 loads at FBSD_KERNPHYS (0x700000); 12+/15+ relocates to 0x800000. */
+    CHECK(elf.load_paddr == FBSD_KERNPHYS ||
+          (elf.relocated && elf.load_paddr == FBSD_KERNPHYS_RELOC),
+          "unsupported kernel load address %llx (expected %llx or %llx)",
+          (unsigned long long)elf.load_paddr,
           (unsigned long long)FBSD_KERNPHYS,
-          (unsigned long long)elf.load_paddr);
+          (unsigned long long)FBSD_KERNPHYS_RELOC);
 
     /* Every segment has to fit into the 4 GiB identity window. */
     for (i = 0; i < elf.nseg; i++) {
@@ -80,7 +83,7 @@ int main(int argc, char **argv)
 
         CHECK(s->vaddr >= FBSD_KERNBASE,
               "segment %d is not linked at KERNBASE", i);
-        CHECK(s->vaddr - FBSD_KERNBASE == s->paddr,
+        CHECK((s->vaddr - FBSD_KERNBASE) + elf.reloc_delta == s->paddr,
               "segment %d has a broken physical address", i);
         CHECK(s->paddr + s->memsz < FBSD_IDENTITY_LIMIT,
               "segment %d does not fit into the identity window", i);
@@ -89,18 +92,21 @@ int main(int argc, char **argv)
 
     /* The segments have to fit into the memory the loader hands over. */
     first = (elf.image_end + FBSD_PAGE_MASK) & ~FBSD_PAGE_MASK;
-    CHECK(first > FBSD_KERNPHYS, "the kernel image is empty");
+    CHECK(first > elf.load_paddr, "the kernel image is empty");
     CHECK(first <= PHYS_SIZE, "the kernel image does not fit into the "
           "physical memory window");
     for (i = 0; i < elf.nseg; i++)
-        CHECK(elf.seg[i].paddr >= FBSD_KERNPHYS &&
+        CHECK(elf.seg[i].paddr >= elf.load_paddr &&
               elf.seg[i].paddr + elf.seg[i].memsz <= first,
-              "segment %d is outside of [0x1000, first)", i);
+              "segment %d is outside of [load_paddr, first)", i);
 
-    /* The entry point has to be inside the first segment. */
-    CHECK(elf.entry >= elf.seg[0].vaddr &&
-          elf.entry < elf.seg[0].vaddr + elf.seg[0].memsz,
-          "the entry point is not inside the first segment");
+    /* The entry point has to be inside one of the loaded segments. */
+    for (i = 0; i < elf.nseg; i++) {
+        if (elf.entry >= elf.seg[i].vaddr &&
+            elf.entry < elf.seg[i].vaddr + elf.seg[i].memsz)
+            entry_ok = 1;
+    }
+    CHECK(entry_ok, "the entry point is not inside any loaded segment");
 
     /* Placing the image has to produce the expected bytes. */
     memset(phys, 0xa5, sizeof(phys));
@@ -145,8 +151,8 @@ int main(int argc, char **argv)
                (unsigned long long)layout.kernend,
                (unsigned long long)layout.first);
 
-        CHECK(layout.image_paddr == FBSD_KERNPHYS,
-              "the image does not start at kernphys");
+        CHECK(layout.image_paddr == elf.load_paddr,
+              "the image does not start at load_paddr");
         CHECK(layout.scratch_paddr >= layout.image_end,
               "the scratch page overlaps the image");
         CHECK(layout.stack_paddr >= layout.scratch_paddr + FBSD_PAGE_SIZE,
@@ -163,9 +169,33 @@ int main(int argc, char **argv)
               "the boot state does not fit into the identity window");
         CHECK(layout.first <= PHYS_SIZE,
               "the boot state does not fit into the physical memory window");
-        /* The kernel stack and the per-CPU data are behind kernend. */
-        CHECK(layout.first - layout.kernend >= FBSD_KERNEL_RESERVE,
-              "the kernel stack is not reserved");
+        if (elf.relocated) {
+            CHECK(layout.kernphys == FBSD_KERNPHYS_RELOC,
+                  "relocated kernphys is wrong");
+            CHECK(layout.first - layout.kernend >= FBSD_STAGING_SLOP,
+                  "relocated staging slop is not reserved");
+            CHECK(layout.kernend_arg + layout.kernphys == layout.kernend,
+                  "relocated kernend_arg does not resolve to kernend");
+            CHECK(layout.modulep_arg - FBSD_KERNLOAD_RELOC + layout.kernphys ==
+                  layout.meta_paddr,
+                  "relocated modulep_arg does not resolve to meta_paddr");
+            CHECK(layout.envp_arg - FBSD_KERNLOAD_RELOC + layout.kernphys ==
+                  layout.env_paddr,
+                  "relocated envp_arg does not resolve to env_paddr");
+            CHECK(layout.modinfo_addr == FBSD_KERNLOAD_RELOC,
+                  "relocated modinfo_addr is wrong");
+        } else {
+            CHECK(layout.kernphys == 0, "legacy kernphys should be 0");
+            /* The kernel stack and the per-CPU data are behind kernend. */
+            CHECK(layout.first - layout.kernend >= FBSD_KERNEL_RESERVE,
+                  "the kernel stack is not reserved");
+            CHECK(layout.modulep_arg == layout.meta_paddr,
+                  "legacy modulep_arg is wrong");
+            CHECK(layout.kernend_arg == layout.kernend,
+                  "legacy kernend_arg is wrong");
+            CHECK(layout.envp_arg == layout.env_paddr,
+                  "legacy envp_arg is wrong");
+        }
     }
 
     if (failures == 0)

@@ -43,6 +43,8 @@
  * (hostbuild/ldscript.gnu of the FreeBSD tree).
  */
 #define FBSD_KERNPHYS            0x700000ULL
+#define FBSD_KERNLOAD_RELOC      0x200000ULL
+#define FBSD_KERNPHYS_RELOC      0x800000ULL
 #define FBSD_PAGE_SIZE           0x1000ULL
 #define FBSD_PAGE_MASK           (FBSD_PAGE_SIZE - 1)
 
@@ -50,11 +52,12 @@
 #define FBSD_IDENTITY_LIMIT      0x100000000ULL
 
 /*
- * The FreeBSD kernel image lives in the low memory (it has to start at
- * kernphys), so everything the loader allocates in Orbis kernel memory has
- * to stay above this address.
+ * The FreeBSD kernel image lives in the low memory (at 0x700000 for 9.3 or
+ * relocated to 0x800000 for 12+/15+), so everything the loader allocates in
+ * Orbis kernel memory has to stay above this address.
  */
-#define FBSD_IMAGE_LIMIT         0x1000000ULL
+#define FBSD_IMAGE_LIMIT         0x4000000ULL
+#define FBSD_PT_HIGH_LIMIT       0x7e000000ULL
 
 /*
  * Page table indices, sys/amd64/include/pmap.h:139-144
@@ -88,7 +91,8 @@
  * set_pcpu section rounded up to a page), so a generous constant is used
  * here; the loader simply maps a bit more than it needs.
  */
-#define FBSD_KERNEL_RESERVE      0x10000ULL   /* 64 KiB */
+#define FBSD_KERNEL_RESERVE      0x10000ULL   /* 64 KiB (FreeBSD 9.3) */
+#define FBSD_STAGING_SLOP        0x800000ULL  /* 8 MiB (FreeBSD 12+/15+) */
 
 /*
  * Preload metadata, sys/sys/linker.h and sys/amd64/include/metadata.h
@@ -157,7 +161,9 @@ struct fbsd_elf_info {
     u64 load_vaddr;          /* lowest PT_LOAD virtual address         */
     u64 load_paddr;          /* lowest PT_LOAD physical address        */
     u64 image_end;           /* end of the last PT_LOAD (physical)     */
-    u64 image_size;          /* memsz of the last PT_LOAD (physical)   */
+    u64 image_size;          /* ELF file size in bytes                 */
+    u64 reloc_delta;         /* PA - (VA - KERNBASE) when relocated    */
+    int relocated;           /* 1 if KERNLOAD=2M relocated to 8M       */
     int nseg;
     struct fbsd_segment seg[FBSD_MAX_SEGMENTS];
 };
@@ -200,6 +206,12 @@ struct fbsd_layout {
     u64 meta_paddr;
     u64 kernend;
     u64 first;
+    u64 kernphys;            /* 0 for 1:1 KVA (9.3); 2M-aligned PA for 15 */
+    u64 modulep_arg;         /* modulep value passed on btext stack    */
+    u64 kernend_arg;         /* physfree value passed on btext stack   */
+    u64 envp_arg;            /* MODINFOMD_ENVP value in metadata       */
+    u64 modinfo_addr;        /* MODINFO_ADDR value in metadata         */
+    u64 modinfo_size;        /* MODINFO_SIZE value in metadata         */
 };
 
 /*
@@ -303,6 +315,9 @@ void fbsd_build_metadata(struct fbsd_buf *b, u64 image_phys, u64 image_size,
 int fbsd_build_pagetables(void *mem, u64 base_phys, u64 first,
                           u64 dmap_pml4i, u64 extra_va, u64 extra_phys,
                           struct fbsd_pagetables *out);
+int fbsd_build_pagetables_reloc(void *mem, u64 base_phys, u64 kernphys,
+                                u64 first, u64 dmap_pml4i, u64 extra_va,
+                                u64 extra_phys, struct fbsd_pagetables *out);
 
 /* Number of 2 MiB pages needed to cover [0, first). */
 u64 fbsd_pd_count(u64 first);
