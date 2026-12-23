@@ -18,9 +18,10 @@
 #include <module_blob.h>
 
 #include "ps4_syscalls.h"
+#include "firmware.h"
 
 #ifndef HDD_BOOT_PATH
-#define HDD_BOOT_PATH "/data/freebsd/"
+#define HDD_BOOT_PATH "/data/freebsd/boot/"
 #endif
 
 static void log_str(const char *msg)
@@ -253,13 +254,19 @@ int main(int argc, char **argv)
 
 	/* Escape sandbox/jail so /data/freebsd/ and USB are accessible */
 	ps4_kexec((void *)kernel_get_root, NULL);
+	log_str("[fbsdloader firmware] extracting Liverpool GPU firmware\n");
+	if (fbsd_extract_liverpool_firmware() != 0)
+		log_str("[fbsdloader firmware] extraction failed; continuing boot\n");
+	else
+		log_str("[fbsdloader firmware] saved to "
+		    "/data/freebsd/firmware/liverpool/\n");
 
 	log_str("[fbsdloader 1] looking for kernel.image\n");
 	if (read_file(HDD_BOOT_PATH "kernel.image", &image, &image_size) &&
-	    read_file("/mnt/usb0/kernel.image", &image, &image_size) &&
-	    read_file("/mnt/usb1/kernel.image", &image, &image_size)) {
+	    read_file("/mnt/usb0/freebsd/boot/kernel.image", &image, &image_size) &&
+	    read_file("/mnt/usb1/freebsd/boot/kernel.image", &image, &image_size)) {
 		log_str("[fbsdloader 1] kernel.image not found (" HDD_BOOT_PATH
-			", /mnt/usb0/, /mnt/usb1/)\n");
+			", /mnt/usb0/freebsd/boot/, /mnt/usb1/freebsd/boot/)\n");
 		send_notification("FreeBSD loader: kernel.image not found");
 		return 1;
 	}
@@ -269,8 +276,8 @@ int main(int argc, char **argv)
 
 	log_str("[fbsdloader 3] looking for optional env.txt\n");
 	if (read_file(HDD_BOOT_PATH "env.txt", &env, &env_size) &&
-	    read_file("/mnt/usb0/env.txt", &env, &env_size) &&
-	    read_file("/mnt/usb1/env.txt", &env, &env_size)) {
+	    read_file("/mnt/usb0/freebsd/boot/env.txt", &env, &env_size) &&
+	    read_file("/mnt/usb1/freebsd/boot/env.txt", &env, &env_size)) {
 		env = NULL;
 		env_size = 0;
 	}

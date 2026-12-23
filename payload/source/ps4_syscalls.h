@@ -13,6 +13,8 @@
 
 #define O_RDONLY       0x0000
 #define O_WRONLY       0x0001
+#define O_CREAT        0x0200
+#define O_TRUNC        0x0400
 #define SEEK_SET       0
 #define SEEK_END       2
 #define PROT_READ      0x01
@@ -33,6 +35,9 @@ ssize_t ps4_read(int fd, void *buf, size_t nbytes);
 ssize_t ps4_write(int fd, const void *buf, size_t nbytes);
 int ps4_open(const char *path, int flags, int mode);
 int ps4_close(int fd);
+int ps4_unlink(const char *path);
+int ps4_rename(const char *from, const char *to);
+int ps4_mkdir(const char *path, int mode);
 int64_t ps4_lseek(int fd, int64_t offset, int whence);
 void *ps4_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
 int ps4_kill(int pid, int sig);

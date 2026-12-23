@@ -30,6 +30,7 @@
 #define sym_sched_unpin               0x00231620ULL
 #define sym_kmem_alloc_contig         0x0024D3D0ULL
 #define sym_copyin                    0x002BD670ULL
+#define sym_copyout                   0x002BD580ULL
 #define sym_printf                    0x002E03E0ULL
 #define sym_critical_enter            0x00364830ULL
 #define sym_critical_exit             0x00364850ULL
@@ -39,6 +40,7 @@
 #define sym_kmem_alloc_patch1         0x00465AACULL
 #define sym_kmem_alloc_patch2         0x00465AB4ULL
 #define sym_kmem_free                 0x00465BB0ULL
+#define sym_gc_get_fw_info            0x004BAEF0ULL
 #define sym_wlanbt                    0x004789F0ULL
 #define sym_sysent                    0x01102B70ULL
 #define sym_prison0                   0x0111FA18ULL

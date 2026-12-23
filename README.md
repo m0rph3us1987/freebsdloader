@@ -10,6 +10,10 @@ Zero external SDK dependencies — builds with standard Linux `gcc`, `objcopy`,
 
 - **`payload/`** — Userland GoldHEN payload (`fbsdloader.bin` / `fbsdloader.elf`):
   - Escalates privileges via syscall 11 (`kexec`) to escape the Orbis sandbox.
+  - Extracts the eight Aeolia Liverpool GPU microcode images from the live
+    FW 12.00 Orbis kernel and writes wrapped `liverpool_*.bin` files to
+    `/data/freebsd/firmware/liverpool/` before looking for `kernel.image`.
+    Existing files are replaced through temporary files and `rename`.
   - Loads `kernel.image` (and optional `env.txt`) from `/data/freebsd/`
     (with fallback to `/mnt/usb0/` and `/mnt/usb1/`).
   - Enables RWX `kmem_alloc` on FW 12.00, copies the embedded kernel module into
