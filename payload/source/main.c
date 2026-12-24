@@ -158,6 +158,32 @@ static int disable_early_fb(void **env, uint64_t *env_size)
 	return 0;
 }
 
+#ifdef PS4_RECOVERY_PAYLOAD
+/* Put this first so an existing env.txt cannot turn recovery into a normal boot. */
+static int enable_recovery(void **env, uint64_t *env_size)
+{
+	static const char setting[] = "ps4.recovery=1\n";
+	char *dst;
+	const char *src = *env;
+	uint64_t i, total;
+
+	if (*env_size > 3072)
+		return -1;
+	total = *env_size + sizeof(setting) - 1;
+	dst = ps4_mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (dst == MAP_FAILED || dst == NULL)
+		return -1;
+	for (i = 0; i < sizeof(setting) - 1; i++)
+		dst[i] = setting[i];
+	for (i = 0; i < *env_size; i++)
+		dst[sizeof(setting) - 1 + i] = src[i];
+	*env = dst;
+	*env_size = total;
+	return 0;
+}
+#endif
+
 /*
  * Ensure every page of this payload (including the embedded kernel module) is
  * resident in RAM before invoking kexec/copyin from a non-sleepable context.
@@ -323,6 +349,14 @@ int main(int argc, char **argv)
 		log_hex(env_size);
 		log_str(" bytes\n");
 	}
+#ifdef PS4_RECOVERY_PAYLOAD
+	if (enable_recovery(&env, &env_size) != 0) {
+		log_str("[fbsdloader] failed to set recovery boot variable\n");
+		return 1;
+	}
+	log_str("[fbsdloader] recovery boot requested\n");
+#endif
+#ifndef PS4_RECOVERY_PAYLOAD
 	if (image_exists("/data/freebsd/system.img") ||
 	    image_exists("/mnt/usb0/freebsd/system.img") ||
 	    image_exists("/mnt/usb1/freebsd/system.img")) {
@@ -332,6 +366,7 @@ int main(int argc, char **argv)
 		}
 		log_str("[fbsdloader 4] system.img present: skipping early framebuffer\n");
 	}
+#endif
 
 	log_str("[fbsdloader 5] enabling RWX kmem_alloc\n");
 	ps4_kexec((void *)kernel_patch_kmem_rwx, NULL);

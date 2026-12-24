@@ -44,6 +44,8 @@ make
 
 Outputs:
 - `fbsdloader.bin` — Flat PIC payload ready to send to GoldHEN (TCP port 9020).
+- `fbsdloader-recovery.bin` — separate payload that sets `ps4.recovery=1` and
+  boots `install.img` even when `system.img` exists (`make recovery`).
 - `fbsdloader.elf` — Linked ELF executable.
 - `module/fbsdloader_module.bin` — Embedded kernel-resident boot module.
 

@@ -1,6 +1,7 @@
 build/
 module/build/
 payload/build/
+payload/build-recovery/
 common/module_blob.h
 *.bin
 *.elf

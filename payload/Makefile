@@ -14,6 +14,10 @@ OBJCOPY := objcopy
 ODIR := build
 SDIR := source
 
+ifeq ($(RECOVERY),1)
+ODIR := build-recovery
+endif
+
 PS4_KERNEL_VERSION ?= 0x1200
 
 IDIRS  := -I$(COMMON) -I$(MODDIR)/source -I$(SDIR)
@@ -23,6 +27,9 @@ CFLAGS := $(IDIRS) -DPS4_KERNEL_VERSION=$(PS4_KERNEL_VERSION) \
 	-Wno-unused-function -Werror=implicit-function-declaration \
 	-ffreestanding -fno-strict-aliasing -fno-exceptions \
 	-fno-asynchronous-unwind-tables -g -O3
+ifeq ($(RECOVERY),1)
+CFLAGS += -DPS4_RECOVERY_PAYLOAD
+endif
 SFLAGS := -nostartfiles -nostdlib -fPIC
 LFLAGS := -nostartfiles -nostdlib -nodefaultlibs \
 	-Xlinker -T $(COMMON)/linker.x -Wl,--build-id=none
@@ -33,6 +40,10 @@ OBJS   := $(patsubst $(SDIR)/%.c,$(ODIR)/%.o,$(CFILES)) $(ODIR)/ps4_cpu.o
 BLOB_H := $(COMMON)/module_blob.h
 ELF    := $(ROOT)/fbsdloader.elf
 TARGET := $(ROOT)/fbsdloader.bin
+ifeq ($(RECOVERY),1)
+ELF    := $(ROOT)/fbsdloader-recovery.elf
+TARGET := $(ROOT)/fbsdloader-recovery.bin
+endif
 
 .DEFAULT_GOAL := $(TARGET)
 

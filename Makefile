@@ -10,7 +10,7 @@
 PS4_KERNEL_VERSION ?= 0x1200
 PS4_IP             ?= $(PS4IP)
 
-.PHONY: all module payload test send clean
+.PHONY: all module payload recovery test send clean
 
 all: payload
 
@@ -19,6 +19,9 @@ module:
 
 payload: module
 	$(MAKE) -C payload PS4_KERNEL_VERSION=$(PS4_KERNEL_VERSION)
+
+recovery: module
+	$(MAKE) -C payload PS4_KERNEL_VERSION=$(PS4_KERNEL_VERSION) RECOVERY=1
 
 test:
 	$(MAKE) -C tests run
@@ -29,5 +32,6 @@ send: payload
 
 clean:
 	$(MAKE) -C payload clean
+	$(MAKE) -C payload clean RECOVERY=1
 	$(MAKE) -C module clean
 	$(MAKE) -C tests clean
