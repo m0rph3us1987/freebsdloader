@@ -121,6 +121,43 @@ static int read_file(const char *path, void **ptr, uint64_t *sz)
 	return 0;
 }
 
+static int image_exists(const char *path)
+{
+	int fd = ps4_open(path, O_RDONLY, 0);
+	int64_t size;
+
+	if (fd < 0)
+		return 0;
+	size = ps4_lseek(fd, 0, SEEK_END);
+	ps4_close(fd);
+	return size > 0;
+}
+
+/* Preserve env.txt overrides: the kernel uses the first matching setting. */
+static int disable_early_fb(void **env, uint64_t *env_size)
+{
+	static const char setting[] = "\nhw.ps4fb.disabled=1\n";
+	char *dst;
+	const char *src = *env;
+	uint64_t i, total;
+
+	/* The handover module has a 4096-byte environment block. */
+	if (*env_size > 3072)
+		return -1;
+	total = *env_size + sizeof(setting) - 1;
+	dst = ps4_mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (dst == MAP_FAILED || dst == NULL)
+		return -1;
+	for (i = 0; i < *env_size; i++)
+		dst[i] = src[i];
+	for (i = 0; i < sizeof(setting) - 1; i++)
+		dst[*env_size + i] = setting[i];
+	*env = dst;
+	*env_size = total;
+	return 0;
+}
+
 /*
  * Ensure every page of this payload (including the embedded kernel module) is
  * resident in RAM before invoking kexec/copyin from a non-sleepable context.
@@ -285,6 +322,15 @@ int main(int argc, char **argv)
 		log_str("[fbsdloader 4] env.txt size: 0x");
 		log_hex(env_size);
 		log_str(" bytes\n");
+	}
+	if (image_exists("/data/freebsd/system.img") ||
+	    image_exists("/mnt/usb0/freebsd/system.img") ||
+	    image_exists("/mnt/usb1/freebsd/system.img")) {
+		if (disable_early_fb(&env, &env_size) != 0) {
+			log_str("[fbsdloader 4] failed to disable early framebuffer\n");
+			return 1;
+		}
+		log_str("[fbsdloader 4] system.img present: skipping early framebuffer\n");
 	}
 
 	log_str("[fbsdloader 5] enabling RWX kmem_alloc\n");

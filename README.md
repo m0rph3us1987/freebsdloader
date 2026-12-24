@@ -14,8 +14,11 @@ Zero external SDK dependencies — builds with standard Linux `gcc`, `objcopy`,
     FW 12.00 Orbis kernel and writes wrapped `liverpool_*.bin` files to
     `/data/freebsd/firmware/liverpool/` before looking for `kernel.image`.
     Existing files are replaced through temporary files and `rename`.
-  - Loads `kernel.image` (and optional `env.txt`) from `/data/freebsd/`
-    (with fallback to `/mnt/usb0/` and `/mnt/usb1/`).
+  - Loads `kernel.image` (and optional `env.txt`) from `/data/freebsd/boot/`
+    (with fallback to `/mnt/usb0/freebsd/boot/` and `/mnt/usb1/freebsd/boot/`).
+  - When `system.img` exists, passes `hw.ps4fb.disabled=1` to FreeBSD so
+    Radeon KMS starts without an early framebuffer handoff. Installer boots
+    still use `ps4fb`; an explicit `env.txt` value takes priority.
   - Enables RWX `kmem_alloc` on FW 12.00, copies the embedded kernel module into
     executable kernel memory, and initializes it.
   - Passes `kernel.image` and `env.txt` to the module via syscall `153`.
@@ -80,8 +83,10 @@ aperture before handover, and exports `ps4.vram_gb`, `ps4.vram_base`, and
 
 ## Deploying to PS4 (FW 12.00)
 
-1. Place `kernel.image` (and optionally `env.txt`, `install.img` / `system.img`)
-   on internal HDD (`/data/freebsd/`) or fallback USB drive root (`/mnt/usb0/`).
+1. Place `kernel.image` (and optionally `env.txt`) in `/data/freebsd/boot/`.
+   Place `install.img` or `system.img` in `/data/freebsd/`. USB fallback paths
+   use the same `freebsd/boot/` and `freebsd/` layout under `/mnt/usb0/` or
+   `/mnt/usb1/`.
 2. Send `fbsdloader.bin` to GoldHEN's BinLoader server (port 9020):
 
 ```sh
